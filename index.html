@@ -65,6 +65,11 @@ li.dead .ph img{filter:grayscale(1)}
 .danger{color:var(--coral);border-color:var(--coral)}
 .danger.solid{background:var(--coral);color:#fff}
 .hide{display:none!important}
+.sync{margin-top:18px;width:100%;display:flex;align-items:center;gap:10px;text-align:left;font-size:15px;padding:10px 14px}
+.dot{width:10px;height:10px;border-radius:50%;flex:none;background:var(--dead)}
+.dot.ok{background:var(--leaf2)}.dot.wait{background:#e0a630}.dot.err{background:var(--coral)}
+.small{font-size:14px;color:var(--mute);margin:0}
+#gMsg:empty{display:none}
 #toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 18px);transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:99px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:9}
 #toast.show{opacity:1}
 @media(max-width:400px){li{grid-template-columns:72px minmax(0,1fr);gap:10px}.ph{width:72px;height:72px}}
@@ -86,13 +91,39 @@ li.dead .ph img{filter:grayscale(1)}
   </div>
   <ul id="list"></ul>
   <form class="add" id="addf"><input type="text" id="newname" placeholder="Add a plant" aria-label="New plant name"><button type="submit" class="primary">Add</button></form>
+  <button class="sync" id="syncBtn"><span class="dot" id="syncDot"></span><span id="syncTxt">Auto backup is off. Tap to set up.</span></button>
   <div class="foot">
-    <button id="exp">Back up</button>
-    <button id="impb">Restore backup</button>
+    <button id="exp">Back up to file</button>
+    <button id="impb">Restore from file</button>
     <input type="file" id="imp" accept=".json,application/json" class="hide">
   </div>
-  <p class="note">Everything is saved on this phone only. Tap Back up now and then and save the file to iCloud Drive.</p>
+  <p class="note">Plant Babysitters v2</p>
 </main>
+
+<div class="veil" id="gveil">
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="gh">
+    <h3 id="gh">Auto backup to GitHub</h3>
+    <p class="small">Every change is saved to a private GitHub repo while the app is open.</p>
+    <label>GitHub username<input type="text" id="gOwner" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label>Backup repo name<input type="text" id="gRepo" placeholder="plants-backup" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label>Access token<input type="password" id="gToken" placeholder="github_pat_…" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <p class="small" id="gMsg"></p>
+    <button id="gSave" class="primary">Save and back up now</button>
+    <div class="grid hide" id="gExist">
+      <button id="gUseRemote" class="primary">Restore it</button>
+      <button id="gUseLocal">Back up this phone</button>
+    </div>
+    <button id="gRestore">Restore from GitHub</button>
+    <div class="grid hide" id="gSure">
+      <button id="gRestoreYes" class="danger solid">Replace this phone's list</button>
+      <button id="gRestoreNo">Cancel</button>
+    </div>
+    <div class="grid">
+      <button id="gOff" class="danger">Turn off</button>
+      <button id="gClose">Close</button>
+    </div>
+  </div>
+</div>
 
 <div class="veil" id="veil">
   <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sh">
@@ -127,18 +158,28 @@ function toast(t){const e=$('toast');e.textContent=t;e.classList.add('show');cle
 // ---------- storage (IndexedDB) ----------
 let db;
 const openDB = () => new Promise((res, rej) => {
-  const r = indexedDB.open('plant-babysitters', 1);
-  r.onupgradeneeded = () => { r.result.createObjectStore('plants', {keyPath:'id'}); r.result.createObjectStore('photos'); };
+  const r = indexedDB.open('plant-babysitters', 2);
+  r.onupgradeneeded = () => {
+    const d = r.result, have = d.objectStoreNames;
+    if (!have.contains('plants')) d.createObjectStore('plants', {keyPath:'id'});
+    if (!have.contains('photos')) d.createObjectStore('photos');
+    if (!have.contains('meta')) d.createObjectStore('meta');
+  };
   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
 });
 const tx = (store, mode, fn) => new Promise((res, rej) => {
   const t = db.transaction(store, mode), s = t.objectStore(store), out = fn(s);
   t.oncomplete = () => res(out && out.result); t.onerror = () => rej(t.error);
 });
-const putPlant = p => tx('plants', 'readwrite', s => s.put(p));
-const delPlant = id => tx('plants', 'readwrite', s => s.delete(id));
-const putPhoto = (id, blob) => tx('photos', 'readwrite', s => s.put(blob, id));
-const delPhoto = id => tx('photos', 'readwrite', s => s.delete(id));
+const rawPutPlant = p => tx('plants', 'readwrite', s => s.put(p));
+const rawPutPhoto = (id, blob) => tx('photos', 'readwrite', s => s.put(blob, id));
+const getMeta = k => tx('meta', 'readonly', s => s.get(k));
+const setMeta = (k, v) => tx('meta', 'readwrite', s => s.put(v, k));
+// Every user change goes through these, so it gets queued for GitHub.
+const putPlant = p => rawPutPlant(p).then(() => queue(null));
+const delPlant = id => tx('plants', 'readwrite', s => s.delete(id)).then(() => queue(null));
+const putPhoto = (id, blob) => rawPutPhoto(id, blob).then(() => queue(id, 'put'));
+const delPhoto = id => tx('photos', 'readwrite', s => s.delete(id)).then(() => queue(id, 'del'));
 const getAll = store => tx(store, 'readonly', s => s.getAll());
 const getAllKeys = store => tx(store, 'readonly', s => s.getAllKeys());
 
@@ -257,7 +298,7 @@ $('eDel').onclick = () => { $('eDel').classList.add('hide'); $('eSure').classLis
 $('eDelNo').onclick = () => { $('eSure').classList.add('hide'); $('eDel').classList.remove('hide'); };
 $('eDelYes').onclick = async () => {
   const p = editing; editing = null;
-  await delPlant(p.id); await delPhoto(p.id);
+  await delPlant(p.id); if (urls[p.id]) await delPhoto(p.id);
   if (urls[p.id]) { URL.revokeObjectURL(urls[p.id]); delete urls[p.id]; }
   plants = plants.filter(x => x !== p);
   $('veil').classList.remove('open'); render(); toast('Deleted ' + p.name);
@@ -285,11 +326,185 @@ $('imp').addEventListener('change', async () => {
     const d = JSON.parse(await f.text());
     if (d.app !== 'plant-babysitters' || !Array.isArray(d.plants)) throw 0;
     await tx('plants', 'readwrite', s => s.clear()); await tx('photos', 'readwrite', s => s.clear());
-    for (const p of d.plants) await putPlant({id: String(p.id), name: String(p.name), to: String(p.to || ''), dead: !!p.dead, order: +p.order || 0});
-    for (const [id, uri] of Object.entries(d.photos || {})) await putPhoto(id, await (await fetch(uri)).blob());
-    await boot(); toast('Backup restored');
+    for (const p of d.plants) await rawPutPlant({id: String(p.id), name: String(p.name), to: String(p.to || ''), dead: !!p.dead, order: +p.order || 0});
+    for (const [id, uri] of Object.entries(d.photos || {})) await rawPutPhoto(id, await (await fetch(uri)).blob());
+    await boot(); await queueAll(); toast('Backup restored');
   } catch (e) { toast('That file isn’t a plant backup'); }
 });
+
+// ---------- GitHub auto backup ----------
+// Repo layout: plants.json (the list) + photos/<plant id>.jpg
+let cfg = null, pend = {data: false, photos: {}}, shas = {}, last = 0, syncing = false, again = false, syncTimer = null, lastErr = '';
+const API = 'https://api.github.com';
+const enc = s => encodeURIComponent(s);
+const blobB64 = b => toB64(b).then(u => u.slice(u.indexOf(',') + 1));
+async function gh(path, opt = {}, raw = false){
+  const r = await fetch(API + path, {...opt, cache: 'no-store', headers: {
+    'Authorization': 'Bearer ' + cfg.token,
+    'Accept': raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    ...(opt.body ? {'Content-Type': 'application/json'} : {})}});
+  return r;
+}
+const fileUrl = p => '/repos/' + enc(cfg.owner) + '/' + enc(cfg.repo) + '/contents/' + p.split('/').map(enc).join('/');
+async function remoteSha(p){
+  const r = await gh(fileUrl(p));
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error('GitHub ' + r.status);
+  return (await r.json()).sha;
+}
+async function putFile(p, b64, msg){
+  for (let tryN = 0; tryN < 2; tryN++) {
+    const sha = tryN === 0 && p in shas ? shas[p] : await remoteSha(p);
+    const r = await gh(fileUrl(p), {method: 'PUT', body: JSON.stringify({message: msg, content: b64, ...(sha ? {sha} : {})})});
+    if (r.ok) { shas[p] = (await r.json()).content.sha; return; }
+    if (r.status !== 409 && r.status !== 422) throw new Error('GitHub ' + r.status);
+    delete shas[p];
+  }
+  throw new Error('GitHub conflict');
+}
+async function delFile(p, msg){
+  const sha = await remoteSha(p);
+  if (sha) {
+    const r = await gh(fileUrl(p), {method: 'DELETE', body: JSON.stringify({message: msg, sha})});
+    if (!r.ok && r.status !== 404) throw new Error('GitHub ' + r.status);
+  }
+  delete shas[p];
+}
+const savePend = () => setMeta('sync', {pend, shas, last});
+
+async function queue(photoId, op){
+  if (photoId) pend.photos[photoId] = op;
+  pend.data = true;
+  await savePend();
+  scheduleSync(1500);
+}
+async function queueAll(){
+  for (const id of await getAllKeys('photos')) pend.photos[id] = 'put';
+  pend.data = true; await savePend(); scheduleSync(200);
+}
+function scheduleSync(ms){ clearTimeout(syncTimer); syncTimer = setTimeout(sync, ms); }
+
+async function sync(){
+  if (!cfg) return showSync();
+  if (syncing) { again = true; return; }
+  if (!pend.data && !Object.keys(pend.photos).length) return showSync();
+  syncing = true; lastErr = ''; showSync();
+  try {
+    for (const [id, op] of Object.entries(pend.photos)) {
+      const path = 'photos/' + id + '.jpg';
+      if (op === 'put') {
+        const blob = await tx('photos', 'readonly', s => s.get(id));
+        if (blob) await putFile(path, await blobB64(blob), 'Photo update');
+      } else await delFile(path, 'Photo removed');
+      if (pend.photos[id] === op) delete pend.photos[id];
+      await savePend();
+    }
+    if (pend.data) {
+      pend.data = false;
+      const out = {app: 'plant-babysitters', v: 2, saved: new Date().toISOString(),
+        plants: plants.map(p => ({id: p.id, name: p.name, to: p.to, dead: !!p.dead, order: p.order, photo: !!urls[p.id]}))};
+      try { await putFile('plants.json', await blobB64(new Blob([JSON.stringify(out, null, 1)])), 'Plant list update'); }
+      catch (e) { pend.data = true; throw e; }
+    }
+    last = Date.now(); await savePend();
+  } catch (e) {
+    lastErr = !navigator.onLine ? 'offline' : /401|403/.test(e.message) ? 'auth' : /404/.test(e.message) ? 'repo' : 'other';
+    await savePend();
+  }
+  syncing = false; showSync();
+  if (again) { again = false; scheduleSync(300); }
+  else if (lastErr && lastErr !== 'auth' && lastErr !== 'repo') scheduleSync(60000);
+}
+
+function showSync(){
+  const dot = $('syncDot'), t = $('syncTxt'), waiting = pend.data || Object.keys(pend.photos).length;
+  dot.className = 'dot';
+  if (!cfg) { t.textContent = 'Auto backup is off. Tap to set up.'; return; }
+  if (syncing) { dot.classList.add('wait'); t.textContent = 'Backing up…'; return; }
+  if (lastErr) {
+    dot.classList.add(lastErr === 'offline' ? 'wait' : 'err');
+    t.textContent = {offline: 'Offline. Will back up when you’re back online.',
+      auth: 'Backup failed: the token was refused. Tap to fix.',
+      repo: 'Backup failed: repo not found. Tap to fix.',
+      other: 'Backup hit a snag. Will retry soon.'}[lastErr];
+    return;
+  }
+  if (waiting) { dot.classList.add('wait'); t.textContent = 'Changes waiting to back up.'; return; }
+  dot.classList.add('ok');
+  t.textContent = last ? 'Backed up ' + new Date(last).toLocaleString([], {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'}) : 'Auto backup is on.';
+}
+
+// settings sheet
+const gMsg = m => { $('gMsg').textContent = m; };
+$('syncBtn').onclick = () => {
+  $('gOwner').value = cfg?.owner || ''; $('gRepo').value = cfg?.repo || 'plants-backup'; $('gToken').value = cfg?.token || '';
+  gMsg(''); $('gSure').classList.add('hide'); $('gExist').classList.add('hide'); $('gRestore').classList.remove('hide');
+  $('gOff').disabled = !cfg; $('gRestore').disabled = !cfg;
+  $('gveil').classList.add('open');
+};
+$('gClose').onclick = () => $('gveil').classList.remove('open');
+$('gveil').addEventListener('click', e => { if (e.target === $('gveil')) $('gveil').classList.remove('open'); });
+$('gSave').onclick = async () => {
+  const c = {owner: $('gOwner').value.trim().replace(/^@/, ''), repo: $('gRepo').value.trim(), token: $('gToken').value.trim()};
+  if (!c.owner || !c.repo || !c.token) return gMsg('Fill in all three boxes.');
+  gMsg('Checking…');
+  const prev = cfg; cfg = c;
+  try {
+    const r = await gh('/repos/' + enc(c.owner) + '/' + enc(c.repo));
+    if (r.status === 401) throw 'That token was refused. Check you copied all of it.';
+    if (r.status === 404) throw 'Can’t find that repo. Check the spelling, and that the token has access to it.';
+    if (!r.ok) throw 'GitHub said ' + r.status + '. Try again in a minute.';
+    const info = await r.json();
+    if (info.permissions && !info.permissions.push) throw 'The token can read the repo but not write. Give it Contents: Read and write.';
+    if (!info.private) gMsg('Heads up: that repo is public. Make it private in its Settings.');
+    if (prev && (prev.owner !== c.owner || prev.repo !== c.repo)) shas = {};
+    await setMeta('cfg', c);
+    $('gOff').disabled = false; $('gRestore').disabled = false;
+    lastErr = '';
+    const sameRepo = prev && prev.owner === c.owner && prev.repo === c.repo;
+    if (!(sameRepo && last) && await remoteSha('plants.json')) {
+      // A backup already exists and this phone hasn't backed up to it: don't overwrite it silently.
+      pend = {data: false, photos: {}}; await savePend(); showSync();
+      gMsg('Connected. This repo already has a backup. Restore it to this phone, or back up this phone over it.');
+      $('gExist').classList.remove('hide');
+      return;
+    }
+    if (info.private) gMsg('Connected. Backing up everything now.');
+    await queueAll();
+  } catch (e) { cfg = prev; gMsg(typeof e === 'string' ? e : 'Couldn’t reach GitHub. Check your connection.'); }
+};
+$('gOff').onclick = async () => {
+  cfg = null; await setMeta('cfg', null); gMsg('Auto backup is off. Your GitHub copy is untouched.');
+  $('gOff').disabled = true; $('gRestore').disabled = true; showSync();
+};
+$('gUseRemote').onclick = () => { $('gExist').classList.add('hide'); $('gRestoreYes').click(); };
+$('gUseLocal').onclick = async () => { $('gExist').classList.add('hide'); gMsg('Backing up this phone now.'); await queueAll(); };
+$('gRestore').onclick = () => { $('gRestore').classList.add('hide'); $('gSure').classList.remove('hide'); };
+$('gRestoreNo').onclick = () => { $('gSure').classList.add('hide'); $('gRestore').classList.remove('hide'); };
+$('gRestoreYes').onclick = async () => {
+  $('gSure').classList.add('hide'); $('gRestore').classList.remove('hide');
+  gMsg('Downloading…');
+  try {
+    const r = await gh(fileUrl('plants.json'), {}, true);
+    if (r.status === 404) throw 'No backup in that repo yet.';
+    if (!r.ok) throw 'GitHub said ' + r.status + '.';
+    const d = await r.json();
+    if (d.app !== 'plant-babysitters' || !Array.isArray(d.plants)) throw 'That repo doesn’t hold a plant backup.';
+    const photos = {};
+    for (const p of d.plants) if (p.photo) {
+      const pr = await gh(fileUrl('photos/' + p.id + '.jpg'), {}, true);
+      if (pr.ok) photos[p.id] = await pr.blob();
+    }
+    await tx('plants', 'readwrite', s => s.clear()); await tx('photos', 'readwrite', s => s.clear());
+    for (const p of d.plants) await rawPutPlant({id: String(p.id), name: String(p.name), to: String(p.to || ''), dead: !!p.dead, order: +p.order || 0});
+    for (const [id, b] of Object.entries(photos)) await rawPutPhoto(id, b);
+    pend = {data: false, photos: {}}; shas = {}; last = Date.now(); lastErr = ''; await savePend();
+    await boot(); gMsg('Restored ' + d.plants.length + ' plants.');
+  } catch (e) { gMsg(typeof e === 'string' ? e : 'Couldn’t reach GitHub. Check your connection.'); }
+};
+addEventListener('online', () => { lastErr = ''; scheduleSync(500); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleSync(500); });
 
 // ---------- start ----------
 async function boot(){
@@ -304,6 +519,10 @@ async function boot(){
       try { localStorage.setItem('seeded', '1'); } catch (e) {}
     }
     await boot();
+    cfg = (await getMeta('cfg')) || null;
+    const s = await getMeta('sync');
+    if (s) { pend = s.pend || pend; shas = s.shas || {}; last = s.last || 0; }
+    showSync(); scheduleSync(800);
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   } catch (e) { $('list').innerHTML = '<li class="empty">Storage isn’t available. Open this from your Home Screen.</li>'; }
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});

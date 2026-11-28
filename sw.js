@@ -1,4 +1,4 @@
-const CACHE = 'plants-v1';
+const CACHE = 'plants-v2';
 const FILES = ['./', './index.html', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
@@ -14,8 +14,10 @@ self.addEventListener('activate', e => {
 // Network first so updates show up, cache as offline fallback.
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET') return;
+  const url = new URL(e.request.url);
+  if (url.origin !== location.origin) return; // GitHub API and fonts go straight to the network
   e.respondWith(
-    fetch(e.request)
+    fetch(url.href, {cache: 'no-cache'})
       .then(r => { const copy = r.clone(); caches.open(CACHE).then(c => c.put(e.request, copy)); return r; })
       .catch(() => caches.match(e.request).then(r => r || caches.match('./index.html')))
   );
